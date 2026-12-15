@@ -37,6 +37,11 @@ on:
         description: "Optional: Slack channel to notify (e.g. #announcements)"
         required: false
         type: string
+      prerelease:
+        description: "Publish a prerelease (e.g. 1.2.0-rc.1). The GitHub release is marked as a prerelease and the version is not registered with the update API, so no site is offered it. With dist_deploy the dist repo gets the tag on its prerelease branch."
+        required: false
+        type: boolean
+        default: false
     secrets:
       UPDATE_API_KEY:
         required: true
@@ -51,6 +56,36 @@ jobs:
     permissions:
       contents: write
     steps:
+      # 0. Decide whether this is a prerelease
+      #
+      # The version decides: a SemVer prerelease has a hyphen after the patch
+      # number (1.2.0-rc.1). The update API offers sites the highest version it
+      # knows, and 1.2.0-rc.1 is higher than 1.1.2, so a prerelease must never
+      # be registered there. That holds for a caller that does not pass
+      # `prerelease` too. A caller that passes `prerelease: true` with a stable
+      # version is stopped here, before anything is published.
+      - name: Resolve release type
+        id: type
+        env:
+          VERSION: ${{ inputs.version }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          # Build metadata (+abc) may contain a hyphen and is not a prerelease.
+          case "${VERSION%%+*}" in
+            *-*) IS_PRERELEASE=true ;;
+            *) IS_PRERELEASE=false ;;
+          esac
+
+          if [ "$PRERELEASE" = "true" ] && [ "$IS_PRERELEASE" = "false" ]; then
+            echo "::error::prerelease is true, but $VERSION is a stable version. Nothing was published."
+            exit 1
+          fi
+          if [ "$PRERELEASE" != "true" ] && [ "$IS_PRERELEASE" = "true" ]; then
+            echo "::warning::$VERSION is a prerelease version, so it is published as a prerelease although the caller did not pass 'prerelease: true'."
+          fi
+
+          echo "prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+
       # 1. Checkout the tag created by foonver
       - uses: actions/checkout@v4
         with:
@@ -237,6 +272,7 @@ jobs:
           tag_name: v${{ inputs.version }}
           name: Release ${{ inputs.version }}
           body: ${{ inputs.release_notes }}
+          prerelease: ${{ steps.type.outputs.prerelease == 'true' }}
           files: release/${{ inputs.slug }}.zip
 
       # 6. Notify Update API
@@ -248,7 +284,11 @@ jobs:
       # the shell only as environment variables, and jq builds the JSON.
       # Pasting them into the script would let a quote in a commit subject
       # end the string and run the rest as shell, with the API key in reach.
+      #
+      # A prerelease is not registered: the API has no prerelease channel, so
+      # every site would be offered it (see "Resolve release type").
       - name: Publish to Update API
+        if: ${{ steps.type.outputs.prerelease != 'true' }}
         env:
           UPDATE_API_KEY: ${{ secrets.UPDATE_API_KEY }}
           SLUG: ${{ inputs.slug }}
@@ -273,7 +313,18 @@ jobs:
             -H "X-API-Key: $UPDATE_API_KEY" \
             --data-binary @-
 
+      - name: Update API skipped
+        if: ${{ steps.type.outputs.prerelease == 'true' }}
+        run: |
+          echo "::notice::${{ inputs.version }} is a prerelease: not registered with the update API, so sites are not offered it."
+
       # 7. Publish to Dist Repo (opt-in with dist_deploy)
+      #
+      # A prerelease is committed and tagged on the dist repo's `prerelease`
+      # branch, so `main` there stays at the latest stable release. Composer
+      # reads the tag from any branch, and installs a prerelease only where a
+      # project asks for it (an exact version, or a stability flag such as
+      # `^1.2@rc`).
       # Callers that still pass only dist_repo used to get a dist push. Say
       # so in the run summary rather than skipping it silently.
       - name: Dist deploy disabled
@@ -288,6 +339,7 @@ jobs:
           DIST_REPO: ${{ inputs.dist_repo }}
           DIST_REPO_SSH_KEY: ${{ secrets.DIST_REPO_SSH_KEY }}
           SSH_AUTH_SOCK: /tmp/ssh_agent.sock
+          IS_PRERELEASE: ${{ steps.type.outputs.prerelease }}
         run: |
           # dist_deploy is an explicit opt-in, so missing settings are errors.
           if [ -z "$DIST_REPO" ]; then
@@ -323,6 +375,13 @@ jobs:
 
           # Clone dist repo
           git clone "$DIST_REPO" dist_repo_clone
+
+          # A prerelease goes on the prerelease branch. Switch to it before the
+          # sync, while the clone is still clean; it starts from the default
+          # branch the first time.
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            git -C dist_repo_clone checkout prerelease 2>/dev/null || git -C dist_repo_clone checkout -b prerelease
+          fi
 
           # Sync files
           # 1. Start with hardcoded safety excludes and force-include composer.json
@@ -366,8 +425,10 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          # Ensure we use the 'main' branch
-          if git checkout main 2>/dev/null; then
+          # Ensure we use the 'main' branch (a prerelease is already on its own)
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            CURRENT_BRANCH="prerelease"
+          elif git checkout main 2>/dev/null; then
             CURRENT_BRANCH="main"
           elif [ "$(git branch --show-current)" = "master" ]; then
             git branch -m master main
@@ -395,7 +456,7 @@ jobs:
         with:
           channel-id: ${{ inputs.slack_channel }}
           slack-message: |
-            🚀 *${{ inputs.slug }}* version *${{ inputs.version }}* has been successfully published!
+            ${{ steps.type.outputs.prerelease == 'true' && '🧪' || '🚀' }} *${{ inputs.slug }}* ${{ steps.type.outputs.prerelease == 'true' && 'prerelease' || 'version' }} *${{ inputs.version }}* has been successfully published!${{ steps.type.outputs.prerelease == 'true' && ' Sites are not offered it as an update.' || '' }}
             <https://github.com/${{ github.repository }}/releases/tag/v${{ inputs.version }}|View Release>
 
             *Release Notes:*
